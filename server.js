@@ -1,43 +1,5 @@
 'use strict';
-/* =====================================================================
-   Maricopa Concrete & Allied — backend
-   Express + MongoDB Atlas (mongoose) + IntaSend (M-Pesa STK Push)
 
-   ENVIRONMENT VARIABLES (Render → Environment, enter values WITHOUT quotes)
-     MONGODB_URI                  required
-     ADMIN_USERNAME / ADMIN_PASSWORD   required for admin login
-     ALLOWED_ORIGINS              comma-separated site URLs (your frontend)
-     PUBLIC_URL                   this server's public URL, e.g. https://xxx.onrender.com
-     INTASEND_ENV                 sandbox | production
-     INTASEND_PUBLISHABLE_KEY
-     INTASEND_SECRET_KEY
-     INTASEND_WEBHOOK_CHALLENGE   same value you typed in the IntaSend dashboard
-     INTASEND_BASE_URL            optional override of the IntaSend API host
-     COLLECTION_PREFIX            optional
-     SEED_SAMPLE_PRODUCTS         "true" to seed sample products on an empty DB
-
-   IntaSend webhook URL (set in the IntaSend dashboard):
-     https://YOUR-SERVER/api/intasend/webhook
-   (https://YOUR-SERVER/api/intasend/webhook/<challenge> also works)
-
-   PUBLIC
-     GET  /health
-     GET  /api/products
-     POST /api/orders                      (needs Idempotency-Key header)
-     POST /api/intasend/stkpush
-     GET  /api/orders/:id/status
-   INTASEND (called by IntaSend)
-     POST /api/intasend/webhook
-   ADMIN (HTTP Basic auth)
-     GET    /api/admin/products
-     POST   /api/admin/products
-     PUT    /api/admin/products/:id
-     DELETE /api/admin/products/:id
-     GET    /api/admin/orders?status=all|paid|pending|cancelled|released|review
-     POST   /api/admin/orders/:id/confirm
-     POST   /api/admin/orders/:id/reject
-     DELETE /api/admin/orders/:id            (unreleased orders only)
-   ===================================================================== */
 require('dotenv').config();
 const crypto = require('crypto');
 const express = require('express');
@@ -64,6 +26,8 @@ INTASEND.base = clean(env.INTASEND_BASE_URL).replace(/\/+$/, '') ||
 const intasendReady = () =>
   !!(INTASEND.pubKey && INTASEND.secretKey && INTASEND.publicUrl && INTASEND.webhookChallenge);
 
+const MAX_KM = 2000;
+
 /* ---------------- Helpers ---------------- */
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -73,6 +37,7 @@ const sha256 = s => crypto.createHash('sha256').update(s).digest();
 const safeEq = (a, b) => crypto.timingSafeEqual(sha256(String(a)), sha256(String(b)));
 const str = (v, max) => String(v ?? '').trim().slice(0, max);
 const isObjectId = v => typeof v === 'string' && /^[a-f\d]{24}$/i.test(v);
+const round2 = n => Math.round(n * 100) / 100;
 
 function normPhone(v) {
   v = String(v || '').replace(/[\s\-+()]/g, '');
@@ -127,7 +92,18 @@ const OrderSchema = new mongoose.Schema({
     options: [{ _id: false, key: String, value: String }],
     note: { type: String, default: '' }
   }],
+  /* total = goods + delivery fee (this is what the customer pays) */
   total: { type: Number, required: true },
+  deliveryFee: { type: Number, default: 0 },
+  delivery: {
+    requested: { type: Boolean, default: false },
+    km: { type: Number, default: 0 },
+    fee: { type: Number, default: 0 },
+    free: { type: Boolean, default: false },
+    rate: { type: Number, default: 0 },
+    minFee: { type: Number, default: 0 },
+    freeAbove: { type: Number, default: 0 }
+  },
   paymentStatus: { type: String, enum: ['pending', 'paid', 'failed', 'cancelled'], default: 'pending', index: true },
   paymentMessage: { type: String, default: '' },
   failedCode: { type: Number, default: null },
@@ -154,9 +130,65 @@ const OrderSchema = new mongoose.Schema({
 OrderSchema.index({ idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 OrderSchema.index({ createdAt: -1 });
 
+/* Small key/value store for store settings (delivery rates live here) */
+const SettingSchema = new mongoose.Schema({
+  key: { type: String, required: true, unique: true },
+  value: { type: mongoose.Schema.Types.Mixed, default: {} }
+}, { timestamps: true });
+
 const PREFIX = clean(env.COLLECTION_PREFIX);
 const Product = mongoose.model('Product', ProductSchema, PREFIX + 'products');
 const Order = mongoose.model('Order', OrderSchema, PREFIX + 'orders');
+const Setting = mongoose.model('Setting', SettingSchema, PREFIX + 'settings');
+
+/* ---------------- Delivery settings ---------------- */
+async function getDelivery() {
+  const doc = await Setting.findOne({ key: 'delivery' }).lean();
+  const v = (doc && doc.value) || {};
+  const num = x => (Number.isFinite(Number(x)) && Number(x) > 0 ? Number(x) : 0);
+  return {
+    enabled: v.enabled !== false,
+    ratePerKm: num(v.ratePerKm),
+    minFee: num(v.minFee),
+    freeAbove: num(v.freeAbove)
+  };
+}
+
+function cleanDelivery(b) {
+  if (!b || typeof b !== 'object') throw new HttpError(400, 'Invalid delivery settings.');
+  const rate = Number(b.ratePerKm);
+  const minFee = b.minFee === undefined || b.minFee === '' || b.minFee === null ? 0 : Number(b.minFee);
+  const freeAbove = b.freeAbove === undefined || b.freeAbove === '' || b.freeAbove === null ? 0 : Number(b.freeAbove);
+  if (!Number.isFinite(rate) || rate <= 0 || rate > 100000)
+    throw new HttpError(400, 'Rate per km must be a number above 0.');
+  if (!Number.isFinite(minFee) || minFee < 0 || minFee > 1e7)
+    throw new HttpError(400, 'Minimum fee must be a number of 0 or more.');
+  if (!Number.isFinite(freeAbove) || freeAbove < 0 || freeAbove > 1e9)
+    throw new HttpError(400, 'Free delivery amount must be a number of 0 or more.');
+  return {
+    enabled: b.enabled !== false && b.enabled !== 'false',
+    ratePerKm: round2(rate),
+    minFee: Math.round(minFee),
+    freeAbove: Math.round(freeAbove)
+  };
+}
+
+/* Works out the delivery fee for an order. goodsTotal is the rounded goods sum. */
+function deliveryQuote(cfg, goodsTotal, asked) {
+  const active = cfg.enabled && cfg.ratePerKm > 0;
+  const snap = { rate: cfg.ratePerKm, minFee: cfg.minFee, freeAbove: cfg.freeAbove };
+  const wants = active && asked && typeof asked === 'object' && (asked.requested === true || asked.requested === 'true');
+  if (!wants) return { requested: false, km: 0, fee: 0, free: false, ...snap };
+
+  const free = cfg.freeAbove > 0 && goodsTotal >= cfg.freeAbove;
+  let km = Number(asked.km);
+  if (!Number.isFinite(km) || km < 0) km = 0;
+  km = round2(km);
+  if (km > MAX_KM) throw new HttpError(400, 'That delivery distance is too far for online orders. Please contact us.');
+  if (!free && km <= 0) throw new HttpError(400, 'Enter the distance to your site in km.');
+  const fee = free ? 0 : Math.max(cfg.minFee, Math.round(km * cfg.ratePerKm));
+  return { requested: true, km, fee, free, ...snap };
+}
 
 /* ---------------- Mappers ---------------- */
 const receiptOf = o => o.intasendReceipt || o.providerRef || o.mpesaReceipt || '';
@@ -179,6 +211,19 @@ const productOut = p => ({
   }))
 });
 
+const deliveryOut = o => {
+  const d = o.delivery || {};
+  return {
+    requested: d.requested === true,
+    km: d.km || 0,
+    fee: d.fee ?? o.deliveryFee ?? 0,
+    free: !!d.free,
+    rate: d.rate || 0,
+    minFee: d.minFee || 0,
+    freeAbove: d.freeAbove || 0
+  };
+};
+
 const orderOut = o => ({
   id: o.id,
   reference: o.reference,
@@ -193,6 +238,8 @@ const orderOut = o => ({
     note: i.note || ''
   })),
   total: o.total,
+  deliveryFee: o.deliveryFee || 0,
+  delivery: deliveryOut(o),
   paymentStatus: o.paymentStatus,
   paymentMessage: o.paymentMessage || '',
   failedCode: o.failedCode ?? null,
@@ -503,6 +550,7 @@ const limiter = (windowMs, limit, message) =>
 const orderLimiter = limiter(60e3, 20, 'Too many orders. Please wait a minute.');
 const stkLimiter = limiter(60e3, 10, 'Too many payment requests. Please wait a minute.');
 const statusLimiter = limiter(60e3, 120, 'Too many status checks. Please slow down.');
+const configLimiter = limiter(60e3, 60, 'Too many requests. Please slow down.');
 const adminLimiter = rateLimit({
   windowMs: 15 * 60e3, limit: 60, skipSuccessfulRequests: true, standardHeaders: true, legacyHeaders: false,
   message: { error: 'Too many failed attempts. Try again in 15 minutes.' }
@@ -516,6 +564,12 @@ app.get('/api/products', ah(async (req, res) => {
   res.json({ products: list.map(productOut) });
 }));
 
+/* ---- Public: store settings the storefront needs (delivery rates) ---- */
+app.get('/api/config', configLimiter, ah(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ delivery: await getDelivery() });
+}));
+
 /* ---- Public: create order ---- */
 app.post('/api/orders', orderLimiter, ah(async (req, res) => {
   const key = req.get('Idempotency-Key') || '';
@@ -523,7 +577,10 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
   const body = req.body || {};
   const requestHash = sha256(JSON.stringify(body)).toString('hex');
 
-  const summary = o => ({ orderId: o.id, reference: o.reference, total: o.total, paymentStatus: o.paymentStatus });
+  const summary = o => ({
+    orderId: o.id, reference: o.reference, total: o.total,
+    deliveryFee: o.deliveryFee || 0, paymentStatus: o.paymentStatus
+  });
   const prior = await Order.findOne({ idempotencyKey: key });
   if (prior) {
     if (prior.requestHash !== requestHash) throw new HttpError(422, 'This Idempotency-Key was already used with different data.');
@@ -547,7 +604,7 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
   const items = [];
   let sum = 0;
   for (const it of rawItems) {
-    const p = byId.get(String(it.productId));
+    const p = byId.get(String(it && it.productId));
     if (!p) throw new HttpError(400, 'One of the products in your cart is no longer available.');
     if (!p.inStock) throw new HttpError(400, `${p.name} is currently out of stock.`);
 
@@ -569,22 +626,27 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
       adj += ch.priceAdjust || 0;
     }
     const unitPrice = Math.max(0, p.price + adj);
-    const lineTotal = Math.round(unitPrice * q * 100) / 100;
+    const lineTotal = round2(unitPrice * q);
     sum += lineTotal;
     items.push({
       productId: String(p._id), name: p.name, quantity: q, unitPrice, lineTotal,
       options: chosen, note: str(it.note, 200)
     });
   }
-  const total = Math.round(sum);
-  if (total <= 0) throw new HttpError(400, 'Order total must be greater than zero.');
+  const goods = Math.round(sum);
+  if (goods <= 0) throw new HttpError(400, 'Order total must be greater than zero.');
+
+  /* Delivery: the server decides the fee from the admin's current rates */
+  const quote = deliveryQuote(await getDelivery(), goods, body.delivery);
+  const total = goods + quote.fee;
 
   let order;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       order = await Order.create({
         reference: newReference(), idempotencyKey: key, requestHash,
-        customer: { name, phone, location }, items, total
+        customer: { name, phone, location }, items, total,
+        deliveryFee: quote.fee, delivery: quote
       });
       break;
     } catch (e) {
@@ -763,6 +825,22 @@ app.delete('/api/admin/products/:id', ah(async (req, res) => {
   res.json({ ok: true });
 }));
 
+/* ---- Admin: delivery settings ---- */
+app.get('/api/admin/config', ah(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ delivery: await getDelivery() });
+}));
+app.put('/api/admin/config', ah(async (req, res) => {
+  const delivery = cleanDelivery(req.body);
+  await Setting.updateOne(
+    { key: 'delivery' },
+    { $set: { value: delivery } },
+    { upsert: true }
+  );
+  console.log(`[config] delivery updated by ${req.admin}:`, JSON.stringify(delivery));
+  res.json({ delivery });
+}));
+
 /* ---- Admin: orders ---- */
 const ORDER_FILTERS = {
   all: {},
@@ -848,13 +926,18 @@ async function main() {
   if (!allowed.length) console.warn('⚠️  ALLOWED_ORIGINS is empty: any website can call this API. Set it in production.');
 
   await mongoose.connect(env.MONGODB_URI, { serverSelectionTimeoutMS: 20000 });
-  await Promise.all([Product.init(), Order.init()]);
+  await Promise.all([Product.init(), Order.init(), Setting.init()]);
   console.log('✅ MongoDB connected');
 
   if (env.SEED_SAMPLE_PRODUCTS === 'true' && (await Product.countDocuments()) === 0) {
     await Product.insertMany(SAMPLE);
     console.log('🌱 Seeded sample products');
   }
+
+  const dl = await getDelivery();
+  console.log(dl.enabled && dl.ratePerKm > 0
+    ? `🛵 Delivery: KSh ${dl.ratePerKm}/km, min KSh ${dl.minFee}, free above KSh ${dl.freeAbove || '(none)'}`
+    : '🛵 Delivery rates not set yet: set them in Admin → Settings → Delivery.');
 
   const server = app.listen(PORT, '0.0.0.0', () =>
     console.log(`🚀 Server listening on :${PORT} (IntaSend: ${intasendReady() ? INTASEND.env : 'off'})`));
