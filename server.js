@@ -27,6 +27,7 @@ const intasendReady = () =>
   !!(INTASEND.pubKey && INTASEND.secretKey && INTASEND.publicUrl && INTASEND.webhookChallenge);
 
 const MAX_KM = 2000;
+const MAX_DISCOUNT_PERCENT = 99;
 
 /* ---------------- Helpers ---------------- */
 class HttpError extends Error {
@@ -54,7 +55,80 @@ function newReference() {
   return r;
 }
 
+/* ---------------- Discount helpers (ADDED) ---------------- */
+/* A discount looks like:
+   { active, type: 'percent'|'fixed', value, label, minQty, startsAt, endsAt } */
+function parseDate(v) {
+  if (!v) return null;
+  const t = new Date(v).getTime();
+  return Number.isFinite(t) ? new Date(t) : null;
+}
+
+function discountState(d, now = Date.now()) {
+  if (!d || !(Number(d.value) > 0)) return 'none';
+  if (d.active === false) return 'off';
+  const s = d.startsAt ? parseDate(d.startsAt)?.getTime() : null;
+  const e = d.endsAt ? parseDate(d.endsAt)?.getTime() : null;
+  if (s && now < s) return 'scheduled';
+  if (e && now > e) return 'expired';
+  return 'active';
+}
+
+function salePrice(price, d) {
+  const base = Number(price) || 0;
+  if (!d) return base;
+  const v = Number(d.value) || 0;
+  if (v <= 0) return base;
+  return Math.max(0, Math.round(d.type === 'fixed' ? base - v : base * (1 - v / 100)));
+}
+
+/* Normalises a discount coming from the admin panel. Returns null to clear it. */
+function cleanDiscount(input, productPrice) {
+  if (input === null || input === undefined) return null;
+  if (typeof input !== 'object') throw new HttpError(400, 'Invalid discount.');
+
+  const type = input.type === 'fixed' ? 'fixed' : 'percent';
+  const value = Number(input.value);
+  if (!Number.isFinite(value) || value <= 0)
+    throw new HttpError(400, 'Discount value must be above 0.');
+  if (type === 'percent' && value >= 100)
+    throw new HttpError(400, 'Percentage discount must be below 100.');
+  if (type === 'fixed' && productPrice != null && productPrice > 0 && value >= productPrice)
+    throw new HttpError(400, 'Fixed discount must be less than the product price.');
+
+  const minQty = input.minQty === '' || input.minQty == null ? 1 : Number(input.minQty);
+  if (!Number.isFinite(minQty) || minQty <= 0)
+    throw new HttpError(400, 'Minimum quantity must be above 0.');
+
+  const startsAt = parseDate(input.startsAt);
+  const endsAt = parseDate(input.endsAt);
+  if (startsAt && endsAt && endsAt <= startsAt)
+    throw new HttpError(400, 'Discount end must be after its start.');
+  if (endsAt && endsAt.getTime() <= Date.now())
+    throw new HttpError(400, 'Discount end date is already in the past.');
+
+  return {
+    active: input.active !== false && input.active !== 'false',
+    type,
+    value: round2(value),
+    label: str(input.label, 60),
+    minQty: round2(minQty),
+    startsAt,
+    endsAt
+  };
+}
+
 /* ---------------- Models ---------------- */
+const DiscountSchema = new mongoose.Schema({
+  active: { type: Boolean, default: true },
+  type: { type: String, enum: ['percent', 'fixed'], default: 'percent' },
+  value: { type: Number, default: 0 },
+  label: { type: String, default: '', maxlength: 60 },
+  minQty: { type: Number, default: 1 },
+  startsAt: { type: Date, default: null },
+  endsAt: { type: Date, default: null }
+}, { _id: false });
+
 const ProductSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true, maxlength: 120 },
   category: { type: String, default: 'Other', trim: true, maxlength: 60 },
@@ -73,7 +147,8 @@ const ProductSchema = new mongoose.Schema({
       choices: [{ _id: false, value: { type: String, required: true }, priceAdjust: { type: Number, default: 0 } }]
     }],
     default: []
-  }
+  },
+  discount: { type: DiscountSchema, default: null } // ADDED
 }, { timestamps: true });
 
 const OrderSchema = new mongoose.Schema({
@@ -89,11 +164,14 @@ const OrderSchema = new mongoose.Schema({
     quantity: Number,
     unitPrice: Number,
     lineTotal: Number,
+    listPrice: { type: Number, default: 0 },        // ADDED
+    originalPrice: { type: Number, default: 0 },    // ADDED
+    discountLabel: { type: String, default: '' },   // ADDED
     options: [{ _id: false, key: String, value: String }],
     note: { type: String, default: '' }
   }],
-  /* total = goods + delivery fee (this is what the customer pays) */
   total: { type: Number, required: true },
+  discountTotal: { type: Number, default: 0 },      // ADDED
   deliveryFee: { type: Number, default: 0 },
   delivery: {
     requested: { type: Boolean, default: false },
@@ -130,7 +208,6 @@ const OrderSchema = new mongoose.Schema({
 OrderSchema.index({ idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 OrderSchema.index({ createdAt: -1 });
 
-/* Small key/value store for store settings (delivery rates live here) */
 const SettingSchema = new mongoose.Schema({
   key: { type: String, required: true, unique: true },
   value: { type: mongoose.Schema.Types.Mixed, default: {} }
@@ -173,7 +250,6 @@ function cleanDelivery(b) {
   };
 }
 
-/* Works out the delivery fee for an order. goodsTotal is the rounded goods sum. */
 function deliveryQuote(cfg, goodsTotal, asked) {
   const active = cfg.enabled && cfg.ratePerKm > 0;
   const snap = { rate: cfg.ratePerKm, minFee: cfg.minFee, freeAbove: cfg.freeAbove };
@@ -193,6 +269,21 @@ function deliveryQuote(cfg, goodsTotal, asked) {
 /* ---------------- Mappers ---------------- */
 const receiptOf = o => o.intasendReceipt || o.providerRef || o.mpesaReceipt || '';
 
+/* ADDED: expose discount state so the admin UI can render "active / scheduled / ended" */
+const discountOut = d => {
+  if (!d || !(Number(d.value) > 0)) return null;
+  return {
+    active: d.active !== false,
+    type: d.type || 'percent',
+    value: d.value || 0,
+    label: d.label || '',
+    minQty: d.minQty || 1,
+    startsAt: d.startsAt || null,
+    endsAt: d.endsAt || null,
+    state: discountState(d)
+  };
+};
+
 const productOut = p => ({
   id: String(p._id),
   name: p.name,
@@ -208,7 +299,8 @@ const productOut = p => ({
   options: (p.options || []).map(o => ({
     key: o.key,
     choices: (o.choices || []).map(c => ({ value: c.value, priceAdjust: c.priceAdjust || 0 }))
-  }))
+  })),
+  discount: discountOut(p.discount)  // ADDED
 });
 
 const deliveryOut = o => {
@@ -234,10 +326,14 @@ const orderOut = o => ({
     quantity: i.quantity,
     unitPrice: i.unitPrice,
     lineTotal: i.lineTotal,
+    listPrice: i.listPrice || i.originalPrice || i.unitPrice || 0,  // ADDED
+    originalPrice: i.originalPrice || i.listPrice || i.unitPrice || 0, // ADDED
+    discountLabel: i.discountLabel || '',                        // ADDED
     options: Object.fromEntries((i.options || []).map(x => [x.key, x.value])),
     note: i.note || ''
   })),
   total: o.total,
+  discountTotal: o.discountTotal || 0,   // ADDED
   deliveryFee: o.deliveryFee || 0,
   delivery: deliveryOut(o),
   paymentStatus: o.paymentStatus,
@@ -251,7 +347,7 @@ const orderOut = o => ({
   reviewNote: o.reviewNote || '',
   createdAt: o.createdAt,
   paidAt: o.paidAt || null,
-  confirmedAt: o.confirmedAt || null
+  confirmedAt: o.confirmedAt || null   // ADDED — 7-day chart depends on this
 });
 
 /* ---------------- Product validation ---------------- */
@@ -291,13 +387,17 @@ function cleanProduct(b) {
     })).filter(c => c.value)
   })).filter(g => g.key && g.choices.length);
 
+  /* ADDED: accept and validate the discount block. 'discount' in body always wins. */
+  const discount = 'discount' in b ? cleanDiscount(b.discount, price) : undefined;
+
   return {
     name, unit, price,
     category: str(b.category, 60) || 'Other',
     description: str(b.description, 1000),
     emoji: str(b.emoji, 8) || '📦',
     inStock: b.inStock !== false && b.inStock !== 'false',
-    image, gradient, specs, options
+    image, gradient, specs, options,
+    ...(discount !== undefined ? { discount } : {})
   };
 }
 
@@ -317,7 +417,6 @@ async function intasendPost(path, payload) {
   return { ok: r.ok, status: r.status, data };
 }
 
-/* IntaSend state strings: PENDING, PROCESSING, COMPLETE, FAILED */
 function mapState(s) {
   s = String(s || '').toUpperCase();
   if (['SUCCESS', 'COMPLETE', 'COMPLETED', 'PAID'].includes(s)) return 'paid';
@@ -325,7 +424,6 @@ function mapState(s) {
   return 'pending';
 }
 
-/* M-Pesa code can arrive under several names depending on the endpoint */
 const pickReceipt = b =>
   String(b.mpesa_reference || b.provider_reference || b.providerReference || b.mpesa_receipt || '');
 
@@ -361,8 +459,7 @@ async function intasendQuery(order) {
   return r.data;
 }
 
-/* ---------------- Payment state changes (single source of truth) ---------------- */
-/* Called by the webhook, the status-check fallback and the STK response. */
+/* ---------------- Payment state changes ---------------- */
 async function applyPaid(order, { providerRef = '', trackingId = '', value = 0, via }) {
   const receipt = providerRef
     ? { intasendReceipt: providerRef, providerRef, mpesaReceipt: providerRef }
@@ -418,7 +515,6 @@ async function applyFailed(order, { message, code }) {
   );
 }
 
-/* Webhook body: { invoice_id, state, api_ref, mpesa_reference, value, failed_reason, failed_code, challenge, ... } */
 async function processWebhook(body) {
   if (!body || typeof body !== 'object') return 'ignored';
   const invoiceId = String(body.invoice_id || body.invoice || '');
@@ -432,15 +528,12 @@ async function processWebhook(body) {
   console.log('[intasend webhook]', JSON.stringify({ invoiceId, trackingId, apiRef, state, value }));
   if (!invoiceId && !trackingId && !apiRef) return 'ignored';
 
-  /* Find the order by invoice, tracking id, then our own reference (api_ref).
-     The api_ref fallback covers a webhook that beats the STK response to the DB. */
   let order = null;
   if (invoiceId) order = await Order.findOne({ checkoutRequestIds: invoiceId });
   if (!order && trackingId) order = await Order.findOne({ checkoutRequestIds: trackingId });
   if (!order && apiRef) order = await Order.findOne({ reference: apiRef });
   if (!order) { console.warn('[intasend webhook] no order for', invoiceId, trackingId, apiRef); return 'no-order'; }
 
-  /* Remember these ids so later lookups and status checks work */
   const ids = [invoiceId, trackingId].filter(Boolean);
   if (ids.length) {
     await Order.updateOne({ id: order.id }, {
@@ -460,7 +553,6 @@ async function processWebhook(body) {
   return 'pending';
 }
 
-/* Fallback for a missed webhook: ask IntaSend directly. Throttled per order. */
 async function reconcile(order) {
   if (!intasendReady() || order.paymentStatus !== 'pending' || !order.checkoutRequestId) return;
   if (order.stkRequestedAt && Date.now() - order.stkRequestedAt.getTime() < 12000) return;
@@ -490,7 +582,6 @@ async function reconcile(order) {
   } catch (e) { console.warn('[reconcile]', e.message); }
 }
 
-/* Background safety net: re-check recent pending payments even if nobody is polling */
 async function sweepPending() {
   if (!intasendReady() || mongoose.connection.readyState !== 1) return;
   try {
@@ -539,7 +630,6 @@ app.use(cors({
   maxAge: 86400
 }));
 
-/* Keep the raw body so optional HMAC signatures can be verified */
 app.use(express.json({
   limit: '3mb',
   verify: (req, _res, buf) => { req.rawBody = buf.toString('utf8'); }
@@ -558,19 +648,18 @@ const adminLimiter = rateLimit({
 
 app.get('/', (req, res) => res.json({ name: 'Maricopa server', ok: true }));
 
-/* ---- Public: products ---- */
+/* ---- Public: products (respects active discount) ---- */
 app.get('/api/products', ah(async (req, res) => {
   const list = await Product.find().sort({ category: 1, name: 1 }).lean();
   res.json({ products: list.map(productOut) });
 }));
 
-/* ---- Public: store settings the storefront needs (delivery rates) ---- */
 app.get('/api/config', configLimiter, ah(async (req, res) => {
   res.set('Cache-Control', 'no-store');
   res.json({ delivery: await getDelivery() });
 }));
 
-/* ---- Public: create order ---- */
+/* ---- Public: create order (ADDED server-side discount application) ---- */
 app.post('/api/orders', orderLimiter, ah(async (req, res) => {
   const key = req.get('Idempotency-Key') || '';
   if (key.length < 8 || key.length > 100) throw new HttpError(400, 'Missing or invalid Idempotency-Key header.');
@@ -579,7 +668,8 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
 
   const summary = o => ({
     orderId: o.id, reference: o.reference, total: o.total,
-    deliveryFee: o.deliveryFee || 0, paymentStatus: o.paymentStatus
+    deliveryFee: o.deliveryFee || 0, discountTotal: o.discountTotal || 0, // ADDED
+    paymentStatus: o.paymentStatus
   });
   const prior = await Order.findOne({ idempotencyKey: key });
   if (prior) {
@@ -603,6 +693,8 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
 
   const items = [];
   let sum = 0;
+  let discountTotal = 0; // ADDED
+
   for (const it of rawItems) {
     const p = byId.get(String(it && it.productId));
     if (!p) throw new HttpError(400, 'One of the products in your cart is no longer available.');
@@ -625,18 +717,34 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
       chosen.push({ key: g.key, value: ch.value });
       adj += ch.priceAdjust || 0;
     }
-    const unitPrice = Math.max(0, p.price + adj);
+
+    const listPrice = Math.max(0, p.price + adj);
+
+    /* ADDED: apply the product discount if it's active AND the quantity threshold is met */
+    const d = p.discount;
+    const dState = discountState(d);
+    const qtyOk = d ? q >= (Number(d.minQty) || 1) : false;
+    const useDiscount = dState === 'active' && qtyOk;
+    const unitPrice = useDiscount ? salePrice(listPrice, d) : listPrice;
+
     const lineTotal = round2(unitPrice * q);
+    const lineDiscount = round2((listPrice - unitPrice) * q);
+
     sum += lineTotal;
+    discountTotal += lineDiscount;
+
     items.push({
-      productId: String(p._id), name: p.name, quantity: q, unitPrice, lineTotal,
+      productId: String(p._id), name: p.name, quantity: q,
+      unitPrice, lineTotal, listPrice,                       // ADDED listPrice
+      originalPrice: listPrice,                              // ADDED originalPrice
+      discountLabel: useDiscount ? (d.label || '') : '',     // ADDED
       options: chosen, note: str(it.note, 200)
     });
   }
+
   const goods = Math.round(sum);
   if (goods <= 0) throw new HttpError(400, 'Order total must be greater than zero.');
 
-  /* Delivery: the server decides the fee from the admin's current rates */
   const quote = deliveryQuote(await getDelivery(), goods, body.delivery);
   const total = goods + quote.fee;
 
@@ -646,6 +754,7 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
       order = await Order.create({
         reference: newReference(), idempotencyKey: key, requestHash,
         customer: { name, phone, location }, items, total,
+        discountTotal: Math.round(discountTotal), // ADDED
         deliveryFee: quote.fee, delivery: quote
       });
       break;
@@ -653,7 +762,7 @@ app.post('/api/orders', orderLimiter, ah(async (req, res) => {
       if (e && e.code === 11000) {
         const dup = await Order.findOne({ idempotencyKey: key });
         if (dup) return res.json(summary(dup));
-        continue; // reference collision: try a new one
+        continue;
       }
       throw e;
     }
@@ -676,7 +785,6 @@ app.post('/api/intasend/stkpush', stkLimiter, ah(async (req, res) => {
     if (!ph) throw new HttpError(400, 'Enter a valid Safaricom number, e.g. 0712 345 678.');
   }
 
-  /* Atomic claim: blocks double-taps and paid/cancelled orders */
   const cutoff = new Date(Date.now() - 45000);
   const order = await Order.findOneAndUpdate(
     {
@@ -729,12 +837,9 @@ app.post('/api/intasend/stkpush', stkLimiter, ah(async (req, res) => {
 
 /* ---- IntaSend webhook ---- */
 function verifyIntasendWebhook(req) {
-  /* 1. challenge in the URL path */
   if (req.params.secret && INTASEND.webhookChallenge && safeEq(req.params.secret, INTASEND.webhookChallenge)) return true;
-  /* 2. challenge in the body (what IntaSend normally sends) */
   const bodyChallenge = req.body && (req.body.challenge || req.body.secret);
   if (bodyChallenge && INTASEND.webhookChallenge && safeEq(clean(bodyChallenge), INTASEND.webhookChallenge)) return true;
-  /* 3. optional HMAC signature header */
   const sig = req.get('X-IntaSend-Signature');
   if (sig && INTASEND.secretKey) {
     const raw = req.rawBody || JSON.stringify(req.body || {});
@@ -753,7 +858,6 @@ const webhookHandler = ah(async (req, res) => {
   try {
     await processWebhook(req.body);
   } catch (e) {
-    /* Reply 500 so IntaSend retries instead of the payment being lost */
     console.error('[intasend webhook] processing failed', e);
     return res.status(500).json({ error: 'Temporary error, please retry.' });
   }
@@ -762,7 +866,7 @@ const webhookHandler = ah(async (req, res) => {
 app.post('/api/intasend/webhook', webhookHandler);
 app.post('/api/intasend/webhook/:secret', webhookHandler);
 
-/* ---- Public: order status (polled by the storefront) ---- */
+/* ---- Public: order status ---- */
 app.get('/api/orders/:id/status', statusLimiter, ah(async (req, res) => {
   res.set('Cache-Control', 'no-store');
   const id = req.params.id;
@@ -814,7 +918,16 @@ app.post('/api/admin/products', ah(async (req, res) => {
 }));
 app.put('/api/admin/products/:id', ah(async (req, res) => {
   if (!isObjectId(req.params.id)) throw new HttpError(404, 'Product not found.');
-  const p = await Product.findByIdAndUpdate(req.params.id, { $set: cleanProduct(req.body) }, { new: true, runValidators: true }).lean();
+  /* ADDED: need current price when discount is fixed and body.price is absent */
+  const current = await Product.findById(req.params.id).lean();
+  if (!current) throw new HttpError(404, 'Product not found.');
+  const body = { ...req.body };
+  if (body.price === undefined) body.price = current.price;
+  const p = await Product.findByIdAndUpdate(
+    req.params.id,
+    { $set: cleanProduct(body) },
+    { new: true, runValidators: true }
+  ).lean();
   if (!p) throw new HttpError(404, 'Product not found.');
   res.json({ product: productOut(p) });
 }));
@@ -881,7 +994,6 @@ app.post('/api/admin/orders/:id/reject', ah(async (req, res) => {
   if (cur.adminConfirmed) throw new HttpError(409, 'This order has already been released and cannot be cancelled.');
   throw new HttpError(409, 'This order is already cancelled.');
 }));
-/* Delete an unreleased order (released orders are kept as a record) */
 app.delete('/api/admin/orders/:id', ah(async (req, res) => {
   const cur = await Order.findOne({ id: req.params.id }).lean();
   if (!cur) throw new HttpError(404, 'Order not found.');
